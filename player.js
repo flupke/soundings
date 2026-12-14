@@ -22,52 +22,6 @@
   let timer, spinner, scrub = false, grabbing = false, resume = false, quality = 'hd'
   let nativeCaptions
 
-  // Pin the opening packets in memory, even on a slow connection.
-  // Other segments can be read again from the HTTP cache.
-  const hot = new Map()
-  let entireHD
-  function cache(key, data) {
-    hot.set(key, data)
-    if (hot.size > 10) {
-      for (const id of hot.keys()) {
-        if (!id.endsWith('/0') && !id.endsWith('/-1')) {
-          hot.delete(id)
-          break
-        }
-      }
-    }
-    return data
-  }
-
-  async function part(q, index, signal) {
-    const key = q + '/' + index
-    if (hot.has(key)) return hot.get(key)
-    const track = media[q]
-    const options = {signal, cache: 'force-cache'}
-    let path, start, end
-    if (track.file) {
-      // The HD movie doubles as the direct-play version. Request only the
-      // complete MP4 boxes needed by this part of the timeline.
-      start = track.cuts[index + 1]
-      end = track.cuts[index + 2]
-      if (entireHD) return entireHD.slice(start, end)
-      options.headers = {Range: 'bytes=' + start + '-' + (end - 1)}
-      path = track.file
-    } else {
-      path = track.folder + '/' + (index < 0 ? 'init.mp4' : String(index).padStart(2, '0') + '.m4s')
-    }
-    const result = await fetch(path, options)
-    if (!result.ok) throw Error(path + ' returned HTTP ' + result.status)
-    const data = await result.arrayBuffer()
-    if (track.file && result.status === 200) {
-      if (data.byteLength < track.cuts.at(-1)) throw Error('Incomplete movie')
-      entireHD = data
-      return data.slice(start, end)
-    }
-    if (track.file && data.byteLength !== end - start) throw Error('Incomplete segment')
-    return cache(key, data)
-  }
-
   // Each packet has a timestamp on a single, always advancing timeline.
   // A lap contains 4,320 video frames and 3,375 AAC packets at 48 kHz.
   // Appending the next lap ahead of the playhead keeps both decoders running.
@@ -78,12 +32,45 @@
       this.source = new MSE()
       this.url = URL.createObjectURL(this.source)
       this.loaded = new Set()
+      // Keep just the selected rendition in tab-scoped blobs. HTTP range
+      // responses can be fetched again every pass, even with force-cache.
+      this.parts = new Map()
       this.source.addEventListener('sourceopen', () => this.open(), {once: true})
     }
     close() {
       this.closed = true
       this.request?.abort()
+      this.parts.clear()
+      this.whole = null
       URL.revokeObjectURL(this.url)
+    }
+    async part(index, signal) {
+      if (this.parts.has(index)) return this.parts.get(index).arrayBuffer()
+      const track = media[this.q]
+      const options = {signal, cache: 'force-cache'}
+      let path, start, end
+      if (track.file) {
+        // Read complete MP4 boxes. The same file can play in a native player.
+        start = track.cuts[index + 1]
+        end = track.cuts[index + 2]
+        if (this.whole) return this.whole.slice(start, end).arrayBuffer()
+        options.headers = {Range: 'bytes=' + start + '-' + (end - 1)}
+        path = track.file
+      } else {
+        path = track.folder + '/' + (index < 0 ? 'init.mp4' : String(index).padStart(2, '0') + '.m4s')
+      }
+      const result = await fetch(path, options)
+      if (!result.ok) throw Error(path + ' returned HTTP ' + result.status)
+      const blob = await result.blob()
+      if (track.file && result.status === 200) {
+        if (blob.size < track.cuts.at(-1)) throw Error('Incomplete movie')
+        this.parts.clear()
+        this.whole = blob
+        return blob.slice(start, end).arrayBuffer()
+      }
+      if (track.file && blob.size !== end - start) throw Error('Incomplete segment')
+      this.parts.set(index, blob)
+      return blob.arrayBuffer()
     }
     async read(index) {
       const request = this.request = new AbortController()
@@ -91,7 +78,7 @@
       for (let attempt = 0; ; attempt++) {
         const alarm = setTimeout(() => request.abort('timeout'), 18000)
         try {
-          return await part(this.q, index, request.signal)
+          return await this.part(index, request.signal)
         } catch (e) {
           if (attempt || request.signal.aborted) throw e
           await new Promise(resolve => setTimeout(resolve, 300))
