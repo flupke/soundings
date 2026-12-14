@@ -1,0 +1,11 @@
+/.work/
+/Frames/
+/Frames.sha256
+/renders/
+/*.blend*
+/*.mp4
+/*.wav
+/*.png
+/Story.vtt
+/Watch.html
+__pycache__/
